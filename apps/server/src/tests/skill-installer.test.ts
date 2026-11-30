@@ -1,5 +1,11 @@
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -131,6 +137,8 @@ describe("skill installer (component 30)", () => {
       expect(agentsMd.split("<!-- polymer:start -->").length - 1).toBe(1);
       expect(agentsMd).toContain(app.url);
       expect(agentsMd).toContain("Do not hand-roll HTTP");
+      // OpenCode path writes no CLAUDE.md.
+      expect(existsSync(join(dir, "CLAUDE.md"))).toBe(false);
 
       // `.gitignore` covers `.polymrc` exactly once…
       const gitignore = readFileSync(join(dir, ".gitignore"), "utf8");
@@ -206,18 +214,92 @@ describe("skill installer (component 30)", () => {
       const mcp = JSON.parse(
         readFileSync(join(dir, ".mcp.json"), "utf8"),
       ) as Record<string, unknown>;
-      expect(
-        (mcp["mcpServers"] as Record<string, Record<string, unknown>>)[
-          "polymer"
-        ]?.["type"],
-      ).toBe("http");
-      expect(
+      const entry = (
+        mcp["mcpServers"] as Record<
+          string,
+          { type: string; command: string; args: string[] }
+        >
+      )["polymer"]!;
+      expect(entry.type).toBe("stdio");
+      expect(entry.args).toEqual([PROXY, "--dir", dir]);
+      // No secret and no env-var indirection anywhere in the config.
+      const raw = readFileSync(join(dir, ".mcp.json"), "utf8");
+      expect(raw).not.toContain("POLYMER_SESSION_TOKEN");
+      expect(raw).not.toContain(
         (
-          (mcp["mcpServers"] as Record<string, Record<string, unknown>>)[
-            "polymer"
-          ]["headers"] as Record<string, string>
-        )["Authorization"],
-      ).toBe("Bearer ${POLYMER_SESSION_TOKEN}");
+          JSON.parse(readFileSync(join(dir, ".polymrc"), "utf8")) as {
+            session_token: string;
+          }
+        ).session_token,
+      );
+
+      // The written entry itself reaches the server with no env secret.
+      const client = new Client({ name: "claude-entry", version: "0.0.0" });
+      await client.connect(
+        new StdioClientTransport({
+          command: entry.command,
+          args: entry.args,
+          env: { PATH: process.env["PATH"] ?? "" },
+        }),
+      );
+      try {
+        const ping = (await client.callTool({
+          name: "ping",
+          arguments: {},
+        })) as { structuredContent: Record<string, unknown> };
+        expect(ping.structuredContent["ok"]).toBe(true);
+      } finally {
+        await client.close();
+      }
+
+      // CLAUDE.md imports AGENTS.md via one managed block; no secret.
+      const claudeMd = readFileSync(join(dir, "CLAUDE.md"), "utf8");
+      expect(claudeMd).toContain("@AGENTS.md");
+      expect(claudeMd.split("<!-- polymer:start -->").length - 1).toBe(1);
+      expect(claudeMd).not.toContain(
+        (
+          JSON.parse(readFileSync(join(dir, ".polymrc"), "utf8")) as {
+            session_token: string;
+          }
+        ).session_token,
+      );
+      // Rerun is idempotent; a stale block is refreshed in place and
+      // surrounding user content is preserved.
+      writeFileSync(
+        join(dir, "CLAUDE.md"),
+        "# mine\n\n<!-- polymer:start -->\nstale\n<!-- polymer:end -->\n\ntail\n",
+      );
+      const rerun = await install(app, dir, [
+        "--name",
+        "claude-agent",
+        "--client",
+        "claude",
+      ]);
+      expect(rerun.status).toBe(0);
+      const claudeMd2 = readFileSync(join(dir, "CLAUDE.md"), "utf8");
+      expect(claudeMd2).toBe(
+        "# mine\n\n<!-- polymer:start -->\n@AGENTS.md\n<!-- polymer:end -->\n\ntail\n",
+      );
+      // Existing CLAUDE.md without a block is appended to, never clobbered.
+      const dir2 = tempRepo();
+      writeFileSync(join(dir2, "CLAUDE.md"), "# keep me\n");
+      const { credential: c2, secret: s2 } = mintCredential(app.db!, {
+        type: "init",
+      });
+      const appended = await install(app, dir2, [
+        "--name",
+        "claude-agent-2",
+        "--init-token-id",
+        c2.credential_id,
+        "--init-token",
+        s2,
+        "--client",
+        "claude",
+      ]);
+      expect(appended.status).toBe(0);
+      expect(readFileSync(join(dir2, "CLAUDE.md"), "utf8")).toBe(
+        "# keep me\n\n<!-- polymer:start -->\n@AGENTS.md\n<!-- polymer:end -->\n",
+      );
 
       const bogus = await install(app, tempRepo(), [
         "--name",
@@ -317,6 +399,87 @@ describe("skill installer (component 30)", () => {
           ] as Record<string, unknown>
         )["url"],
       ).toBe("https://elsewhere.example/mcp");
+    } finally {
+      await app.close();
+    }
+  }, 60000);
+
+  it("--client claude merges into an existing .mcp.json, never clobbering other servers, a different polymer entry, or malformed files", async () => {
+    const app = await listen("127.0.0.1", 0, {
+      databasePath: tempDbPath("polymer-skill-"),
+    });
+    let n = 0;
+    const run = async (dir: string, content: string) => {
+      const path = join(dir, ".mcp.json");
+      if (content) writeFileSync(path, content);
+      const { credential, secret } = mintCredential(app.db!, { type: "init" });
+      const res = await install(app, dir, [
+        "--name",
+        `mcp-merge-${++n}`,
+        "--init-token-id",
+        credential.credential_id,
+        "--init-token",
+        secret,
+        "--client",
+        "claude",
+      ]);
+      return { res, path };
+    };
+    try {
+      const dir = tempRepo();
+      const other = { type: "http", url: "https://mcp.other.example/mcp" };
+      const { res, path } = await run(
+        dir,
+        JSON.stringify({ keep: 1, mcpServers: { other } }),
+      );
+      expect(res.status).toBe(0);
+      const merged = JSON.parse(readFileSync(path, "utf8")) as Record<
+        string,
+        Record<string, unknown>
+      >;
+      expect(merged["keep"]).toBe(1);
+      expect(merged["mcpServers"]?.["other"]).toEqual(other);
+      expect(merged["mcpServers"]?.["polymer"]).toBeDefined();
+
+      // Rerun is idempotent.
+      const before = readFileSync(path, "utf8");
+      expect((await run(dir, "")).res.status).toBe(0);
+      expect(readFileSync(path, "utf8")).toBe(before);
+
+      // A different polymer entry is refused and the file is untouched.
+      const conflict = JSON.stringify({
+        mcpServers: { polymer: { type: "http", url: "https://x.example/mcp" } },
+      });
+      const c = await run(tempRepo(), conflict);
+      expect(c.res.status).toBe(1);
+      expect(c.res.stderr).toContain('different "polymer"');
+      expect(readFileSync(c.path, "utf8")).toBe(conflict);
+
+      // The pre-#171 http entry is upgraded to stdio in place.
+      const legacyDir = tempRepo();
+      const l = await run(
+        legacyDir,
+        JSON.stringify({
+          mcpServers: {
+            polymer: {
+              type: "http",
+              url: `${app.url}/mcp`,
+              headers: { Authorization: "Bearer ${POLYMER_SESSION_TOKEN}" },
+            },
+          },
+        }),
+      );
+      expect(l.res.status).toBe(0);
+      const upgraded = JSON.parse(readFileSync(l.path, "utf8")) as {
+        mcpServers: { polymer: { type: string } };
+      };
+      expect(upgraded.mcpServers.polymer.type).toBe("stdio");
+
+      // Malformed JSON is refused and the file is untouched.
+      const m = await run(tempRepo(), "{ not json");
+      expect(m.res.status).toBe(1);
+      expect(m.res.stderr).toContain("cannot parse");
+      expect(readFileSync(m.path, "utf8")).toBe("{ not json");
     } finally {
       await app.close();
     }

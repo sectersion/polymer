@@ -12,14 +12,19 @@
  * - Host-native MCP client config, no secrets, safe to track:
  *   `opencode.json` for --client opencode (merged into an existing
  *   config, `mcp.servers.polymer` entry); `.mcp.json` for --client
- *   claude (from mcp.json.template). The Bearer travels via
- *   `{env:POLYMER_SESSION_TOKEN}` / `${POLYMER_SESSION_TOKEN}` header
- *   substitution, never a literal secret.
+ *   claude (`mcpServers.polymer`, merged). Both run `polymer-proxy`
+ *   over stdio, which reads the Bearer from `.polymrc`: no secret in
+ *   the shell environment, argv, or config.
+ * - `.claude/settings.local.json` (--client claude only): merged
+ *   SessionStart/PostToolUse/SessionEnd hooks running `hook.mjs`, so
+ *   a session heartbeats without the model calling any tool.
  * - `.gitignore`: gains a `.polymrc` line (exact-line match, so
  *   reruns never duplicate it).
  * - `AGENTS.md`: a marker-delimited Polymer section telling the agent
  *   a managed MCP connection exists — so it uses the preconfigured
  *   `polymer` tools instead of hand-rolling HTTP clients.
+ * - `CLAUDE.md` (--client claude only): a marker-delimited `@AGENTS.md`
+ *   import, since Claude Code does not read AGENTS.md.
  */
 
 import {
@@ -46,7 +51,7 @@ function usage() {
     "only when no working credentials exist yet for --server/--name.",
     "--client picks the config format: opencode writes/merges",
     'opencode.json (mcp.servers, type "remote"); claude writes',
-    '.mcp.json (mcpServers, type "http").',
+    '.mcp.json (mcpServers, type "stdio").',
   ].join("\n");
 }
 
@@ -136,15 +141,68 @@ async function enroll(server, mcpPath, { initTokenId, initToken, name, role }) {
   return content;
 }
 
-function writeMcpJson(dir, server, client) {
-  const template = readFileSync(join(HERE, "mcp.json.template"), "utf8");
+function writeMcpJson(dir, server, mcpPath) {
+  const desired = stdioEntry(dir);
+  // The pre-#171 installer wrote an http entry reading the Bearer from
+  // the shell environment; recognize exactly that shape and upgrade it.
+  const legacy = {
+    type: "http",
+    url: `${server}${mcpPath}`,
+    headers: { Authorization: "Bearer ${POLYMER_SESSION_TOKEN}" },
+  };
+  const path = join(dir, ".mcp.json");
+  const config = readJsonObject(path);
+  const servers = (config.mcpServers ??= {});
+  if (
+    typeof servers !== "object" ||
+    servers === null ||
+    Array.isArray(servers)
+  ) {
+    throw new Error(`${path}: "mcpServers" is not an object`);
+  }
+  setPolymerEntry(servers, desired, path, legacy);
   writeFileSync(
-    join(dir, ".mcp.json"),
-    `${template
-      .replaceAll("${POLYMER_SERVER}", server)
-      .replaceAll("${MCP_TYPE}", client === "claude" ? "http" : "remote")
-      .trim()}\n`,
+    path,
+    `${JSON.stringify(config, null, 2)}
+`,
   );
+  return path;
+}
+
+/** Parse an existing JSON(C) config; a missing or empty file is `{}`. */
+function readJsonObject(path) {
+  let config = {};
+  if (existsSync(path)) {
+    const text = readFileSync(path, "utf8");
+    if (text.trim() !== "") {
+      try {
+        config = JSON.parse(path.endsWith(".jsonc") ? stripJsonc(text) : text);
+      } catch (err) {
+        throw new Error(`cannot parse ${path}: ${err.message}`);
+      }
+    }
+  }
+  if (typeof config !== "object" || config === null || Array.isArray(config)) {
+    throw new Error(`${path} does not contain a JSON object`);
+  }
+  return config;
+}
+
+/** Set `servers.polymer`; a different existing entry is an error, never a clobber. */
+function setPolymerEntry(servers, desired, path, legacy) {
+  const existing = servers.polymer;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  if (
+    existing !== undefined &&
+    !same(existing, desired) &&
+    !(legacy && same(existing, legacy))
+  ) {
+    throw new Error(
+      `${path} already defines a different "polymer" MCP server entry; ` +
+        "review it by hand or remove it, then rerun polymer-install",
+    );
+  }
+  servers.polymer = desired;
 }
 
 /**
@@ -174,6 +232,15 @@ function opencodeEntry(dir) {
   };
 }
 
+/** Claude Code launches the same bridge over stdio (no secret in env/argv/config). */
+function stdioEntry(dir) {
+  return {
+    type: "stdio",
+    command: process.execPath,
+    args: [join(HERE, "proxy.mjs"), "--dir", dir],
+  };
+}
+
 function findOpencodeConfig(dir) {
   for (const rel of [
     "opencode.json",
@@ -196,20 +263,7 @@ function findOpencodeConfig(dir) {
 function writeOpencodeConfig(dir) {
   const desired = opencodeEntry(dir);
   const path = findOpencodeConfig(dir) ?? join(dir, "opencode.json");
-  let config = {};
-  if (existsSync(path)) {
-    const text = readFileSync(path, "utf8");
-    if (text.trim() !== "") {
-      try {
-        config = JSON.parse(path.endsWith(".jsonc") ? stripJsonc(text) : text);
-      } catch (err) {
-        throw new Error(`cannot parse ${path}: ${err.message}`);
-      }
-    }
-  }
-  if (typeof config !== "object" || config === null || Array.isArray(config)) {
-    throw new Error(`${path} does not contain a JSON object`);
-  }
+  const config = readJsonObject(path);
   config.$schema ??= "https://opencode.ai/config.json";
   const mcp = (config.mcp ??= {});
   if (typeof mcp !== "object" || mcp === null || Array.isArray(mcp)) {
@@ -223,25 +277,71 @@ function writeOpencodeConfig(dir) {
   ) {
     throw new Error(`${path}: "mcp.servers" is not an object`);
   }
-  const existing = servers.polymer;
-  if (
-    existing !== undefined &&
-    JSON.stringify(existing) !== JSON.stringify(desired)
-  ) {
-    throw new Error(
-      `${path} already defines a different "polymer" MCP server entry; ` +
-        "review it by hand or remove it, then rerun polymer-install",
-    );
-  }
-  servers.polymer = desired;
+  setPolymerEntry(servers, desired, path);
   writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
   return path;
 }
 
-function writeClientConfig(dir, server, client) {
-  return client === "claude"
-    ? writeMcpJson(dir, server, client)
-    : writeOpencodeConfig(dir);
+/**
+ * Merge Polymer hook entries into project `.claude/settings.local.json`
+ * (gitignored by Claude Code; the commands embed machine-absolute
+ * paths). Existing settings and other hooks are preserved; an entry
+ * already present verbatim is not duplicated.
+ */
+function writeClaudeHooks(dir) {
+  const path = join(dir, ".claude", "settings.local.json");
+  const config = readJsonObject(path);
+  const hooks = (config.hooks ??= {});
+  if (typeof hooks !== "object" || hooks === null || Array.isArray(hooks)) {
+    throw new Error(`${path}: "hooks" is not an object`);
+  }
+  const script = join(HERE, "hook.mjs");
+  for (const [event, mode] of [
+    ["SessionStart", "session"],
+    ["PostToolUse", "tool"],
+    ["SessionEnd", "end"],
+  ]) {
+    const command = `"${process.execPath}" "${script}" --dir "${dir}" ${mode}`;
+    const groups = (hooks[event] ??= []);
+    if (!Array.isArray(groups)) {
+      throw new Error(`${path}: "hooks.${event}" is not an array`);
+    }
+    const present = groups.some((g) =>
+      g?.hooks?.some?.((h) => h?.command === command),
+    );
+    if (!present) {
+      groups.push({ hooks: [{ type: "command", command, timeout: 10 }] });
+    }
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
+  console.error(
+    `polymer-install: registered executable Claude Code hooks in ${path}; ` +
+      "Claude Code will ask you to accept them (trust prompt) on next start",
+  );
+}
+
+// Hook commands are shell strings: refuse paths the double-quoting above
+// cannot make safe on both POSIX and cmd.exe, before anything is written.
+function assertShellSafe(dir) {
+  for (const p of [dir, process.execPath, join(HERE, "hook.mjs")]) {
+    if (/["`$%\r\n]/.test(p)) {
+      throw new Error(
+        `path ${JSON.stringify(p)} contains one of " \` $ % or a newline; ` +
+          "use a path without them for --client claude hooks",
+      );
+    }
+  }
+}
+
+const hooksPath = (dir, client) =>
+  client === "claude" ? join(dir, ".claude", "settings.local.json") : null;
+
+function writeClientConfig(dir, server, client, mcpPath) {
+  if (client !== "claude") return writeOpencodeConfig(dir);
+  const path = writeMcpJson(dir, server, mcpPath);
+  writeClaudeHooks(dir);
+  return path;
 }
 
 function agentsMdBlock(server) {
@@ -254,22 +354,30 @@ function agentsMdBlock(server) {
     "- Use the polymer MCP tools for fleet coordination (ping, get_tasks,",
     "  claim_task, send_heartbeat, post_comment). Do not hand-roll HTTP",
     "  clients against the server.",
-    "- Calls authenticate from `.polymrc` automatically (OpenCode runs a",
-    "  stdio bridge, `polymer-proxy`; no secrets in config, env, or argv).",
+    "- Calls authenticate from `.polymrc` automatically (a stdio bridge,",
+    "  `polymer-proxy`, attaches the credential; no secrets in config,",
+    "  env, or argv).",
     "  Never paste, log, or commit its contents.",
     "- Read-only connectivity check: `polymer-status`.",
     "<!-- polymer:end -->",
   ].join("\n");
 }
 
+// Claude Code reads CLAUDE.md, not AGENTS.md; its `@path` import keeps
+// the instructions single-sourced in AGENTS.md.
+const CLAUDE_MD_BLOCK = [
+  "<!-- polymer:start -->",
+  "@AGENTS.md",
+  "<!-- polymer:end -->",
+].join("\n");
+
 /**
  * Append (or refresh, between exact markers) the Polymer section in
- * the target repo's AGENTS.md so an unprimed agent discovers the
+ * `file` of the target repo so an unprimed agent discovers the
  * managed connection without being told in a prompt.
  */
-function ensureAgentsMd(dir, server) {
-  const path = join(dir, "AGENTS.md");
-  const block = agentsMdBlock(server);
+function ensureBlock(dir, file, block) {
+  const path = join(dir, file);
   const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
   const re = /<!-- polymer:start -->[\s\S]*?<!-- polymer:end -->/;
   const match = existing.match(re);
@@ -288,13 +396,21 @@ function ensureAgentsMd(dir, server) {
   return true;
 }
 
+function ensureInstructions(dir, server, client) {
+  ensureBlock(dir, "AGENTS.md", agentsMdBlock(server));
+  if (client === "claude") ensureBlock(dir, "CLAUDE.md", CLAUDE_MD_BLOCK);
+}
+
 function ensureGitignore(dir) {
   const path = join(dir, ".gitignore");
   const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
-  const lines = existing.split("\n");
-  if (lines.some((line) => line.trim() === ".polymrc")) return false;
+  const lines = existing.split("\n").map((line) => line.trim());
+  const missing = [".polymrc", ".polymer-hook-stamp"].filter(
+    (entry) => !lines.includes(entry),
+  );
+  if (missing.length === 0) return false;
   const prefix = existing === "" || existing.endsWith("\n") ? "" : "\n";
-  writeFileSync(path, `${existing}${prefix}.polymrc\n`);
+  writeFileSync(path, `${existing}${prefix}${missing.join("\n")}\n`);
   return true;
 }
 
@@ -321,6 +437,13 @@ async function main() {
   if (!/^https?:\/\//.test(server)) {
     fail(2, `--server must be an http(s) URL, got ${JSON.stringify(server)}`);
   }
+  if (client === "claude") {
+    try {
+      assertShellSafe(dir);
+    } catch (err) {
+      fail(2, err.message);
+    }
+  }
   mkdirSync(dir, { recursive: true });
 
   // Idempotent fast path: matching credentials that still work only
@@ -335,8 +458,8 @@ async function main() {
   ) {
     let configPath;
     try {
-      configPath = writeClientConfig(dir, server, client);
-      ensureAgentsMd(dir, server);
+      configPath = writeClientConfig(dir, server, client, mcpPath);
+      ensureInstructions(dir, server, client);
     } catch (err) {
       fail(1, err.message);
     }
@@ -352,6 +475,7 @@ async function main() {
         config: configPath,
         env_var: "POLYMER_SESSION_TOKEN",
         gitignore_touched: gitignoreTouched,
+        hooks: hooksPath(dir, client),
       }),
     );
     return;
@@ -388,8 +512,8 @@ async function main() {
   chmodSync(rcPath, 0o600);
   let configPath;
   try {
-    configPath = writeClientConfig(dir, server, client);
-    ensureAgentsMd(dir, server);
+    configPath = writeClientConfig(dir, server, client, mcpPath);
+    ensureInstructions(dir, server, client);
   } catch (err) {
     fail(1, err.message);
   }
@@ -406,6 +530,7 @@ async function main() {
       config: configPath,
       env_var: "POLYMER_SESSION_TOKEN",
       gitignore_touched: gitignoreTouched,
+      hooks: hooksPath(dir, client),
     }),
   );
 }

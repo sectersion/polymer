@@ -11,7 +11,7 @@ import { attachUpgrade, EventBus, REVALIDATE_INTERVAL_MS } from "./events.js";
 import { WebSocketServer } from "ws";
 import { createAdminLimiters, handleAdminRequest } from "./admin.js";
 import { DEFAULT_OTEL_OPTIONS, handleOtlpRequest } from "./otel.js";
-import { TelemetryQueue } from "../telemetry/queue.js";
+import { DEFAULT_QUEUE_MAX_BYTES, TelemetryQueue } from "../telemetry/queue.js";
 import {
   DEFAULT_RETENTION_DAYS,
   runTelemetryRetention,
@@ -20,6 +20,7 @@ import { createLeaseNotifier, runLivenessSweep } from "../identity/watchdog.js";
 import { handleRestRequest } from "./rest.js";
 import { handleTelemetryRequest } from "./telemetry.js";
 import { extractBearerToken } from "../identity/auth.js";
+import { logSecurityEvent } from "../identity/security-log.js";
 import {
   RefreshError,
   refreshReconnect,
@@ -36,7 +37,7 @@ import {
   openDatabase,
   type PolymerDatabase,
 } from "../database/db.js";
-import { MAX_JSON_BODY_BYTES, MAX_REQUEST_BYTES, readBody } from "./common.js";
+import { MAX_JSON_BODY_BYTES, readBody } from "./common.js";
 
 const HEALTH_PATH = "/health";
 
@@ -89,6 +90,11 @@ interface PolymerServerOptions {
   telemetryBatchMaxSpans?: number;
   /** Component 23: max batches held in memory (default 100). */
   telemetryQueueMaxBatches?: number;
+  /** Wire-byte budget across queued OTLP batches (default 64 MiB;
+   * design key telemetry.queue_max_bytes). Clamped to at least
+   * telemetryMaxRequestBytes so one maximum-size request always fits;
+   * non-finite or <= 0 values are refused at startup. */
+  telemetryQueueMaxBytes?: number;
   /** Component 23: flush interval in ms (default 1000). */
   telemetryBatchFlushMs?: number;
   /** Component 28: telemetry retention window in days (default 7).
@@ -181,11 +187,41 @@ export async function createPolymerServer(
       req.headers["x-forwarded-for"],
       trustedProxies,
     );
+  /** Bearer verification under the per-IP probe budget. The unit is
+   * consumed BEFORE the lookup (so an invalid-Bearer flood is
+   * rate-limited, never free) and refunded when the credential turns
+   * out valid (so agents sharing one IP are never starved by each
+   * other's traffic). consume -> verify -> refund MUST stay
+   * synchronous with no await in between: the refund is only correct
+   * because nothing can interleave. */
+  const verifyBearerBudgeted = (
+    req: IncomingMessage,
+    token: string,
+  ): ReturnType<typeof verifySessionToken> | { limited: true } => {
+    const key = `ip:${clientIpFor(req)}`;
+    if (!mcpLimiter.consume(key)) return { limited: true };
+    const session = verifySessionToken(db!, token);
+    if (session.ok) mcpLimiter.refund(key);
+    return session;
+  };
   // Component 23: the bounded telemetry queue. One per server; the
   // OTLP handler enqueues validated batches and the timer flushes
   // them to SQLite. Unref'd so tests never hang on the handle.
+  const requestedQueueBytes =
+    options.telemetryQueueMaxBytes ?? DEFAULT_QUEUE_MAX_BYTES;
+  // Clamp valid values up to one max-size request; pass nonsense
+  // through unclamped so the queue refuses it at startup.
+  const queueMaxBytes =
+    Number.isFinite(requestedQueueBytes) && requestedQueueBytes > 0
+      ? Math.max(
+          requestedQueueBytes,
+          options.telemetryMaxRequestBytes ??
+            DEFAULT_OTEL_OPTIONS.maxRequestBytes,
+        )
+      : requestedQueueBytes;
   const telemetryQueue = new TelemetryQueue(db, {
     maxBatches: options.telemetryQueueMaxBatches ?? 100,
+    maxBytes: queueMaxBytes,
     flushMs: options.telemetryBatchFlushMs ?? 1000,
   });
   telemetryQueue.start();
@@ -311,7 +347,7 @@ export async function createPolymerServer(
           });
           return;
         }
-        const body = await readBody(req, MAX_REQUEST_BYTES);
+        const body = await readBody(req, MAX_JSON_BODY_BYTES);
         if (body.kind === "too-large") {
           jsonResponse(
             res,
@@ -337,15 +373,11 @@ export async function createPolymerServer(
           if (err instanceof RefreshError) {
             if (err.code === "reconnect_already_used") {
               // Security event: no secret material, identifiers only.
-              console.warn(
-                JSON.stringify({
-                  event: "reconnect_already_used",
-                  credential_id: err.credentialId,
-                  agent_id: err.agentId,
-                  ip: clientIpFor(req),
-                  at: new Date().toISOString(),
-                }),
-              );
+              logSecurityEvent("reconnect_already_used", {
+                credential_id: err.credentialId,
+                agent_id: err.agentId,
+                ip: clientIpFor(req),
+              });
             }
             jsonResponse(res, 401, { error: err.code });
             return;
@@ -383,6 +415,7 @@ export async function createPolymerServer(
               DEFAULT_OTEL_OPTIONS.batchMaxSpans,
           },
           (batch) => telemetryQueue.enqueue(batch),
+          verifyBearerBudgeted,
         )
       ) {
         return;
@@ -443,7 +476,14 @@ export async function createPolymerServer(
         const token = extractBearerToken(req.headers["authorization"]);
         let agentId: string | undefined;
         if (token !== undefined && db) {
-          const session = verifySessionToken(db, token);
+          const session = verifyBearerBudgeted(req, token);
+          if ("limited" in session) {
+            jsonResponse(res, 429, {
+              error: "rate_limit_exceeded",
+              retry_after: 60,
+            });
+            return;
+          }
           if (!session.ok) {
             // Catalog: invalid_token is the 401 code for a missing or
             // unknown/wrong credential (unauthorized is the 403 code
@@ -494,9 +534,18 @@ export async function createPolymerServer(
             });
             return;
           }
+          // Genuinely unauthenticated bootstrap call only (never an
+          // invalid-Bearer 401/429, which returned above): carry the
+          // client IP for security logging. Informational; identity
+          // reads only `extra.agentId`, which is absent here.
+          (req as IncomingMessage & { auth?: unknown }).auth = {
+            clientId: "",
+            extra: { clientIp: clientIpFor(req) },
+          };
           if (isRegisterAgentCall(message)) {
             const ip = clientIpFor(req);
             if (!initVerifyLimiter.consume(ip)) {
+              logSecurityEvent("otp_failed", { outcome: "rate_limited", ip });
               jsonResponse(res, 429, {
                 error: "rate_limit_exceeded",
                 retry_after: 60,
@@ -506,13 +555,14 @@ export async function createPolymerServer(
           }
         }
         // MCP budget: consumed before any session work. Authenticated
-        // requests key on the validated agent id; EVERYTHING
-        // unauthenticated — the initialize handshake, bootstrap
-        // notifications, register_agent, invalid-bearer probes —
-        // consumes the source-IP budget, so probing credentials or
-        // spamming keep-alives is rate-limited, never free. Session-
-        // bound notifications from unauthenticated bootstrap clients
-        // therefore no longer count as "free" traffic.
+        // requests key on the validated agent id; unauthenticated
+        // traffic — the initialize handshake, bootstrap notifications,
+        // register_agent — consumes the source-IP budget, so spamming
+        // keep-alives is rate-limited, never free. Invalid-Bearer probes
+        // were already charged to that same IP budget above, BEFORE the
+        // credential lookup (consume-then-refund-on-success in
+        // verifyBearerBudgeted); valid Bearers got their unit back, so
+        // they spend only their own agent bucket.
         const clientIp = clientIpFor(req);
         const limitKey =
           agentId !== undefined ? `agent:${agentId}` : `ip:${clientIp}`;
@@ -645,7 +695,10 @@ export async function createPolymerServer(
       telemetryQueue.flush();
     } catch (err) {
       // Best effort on the way out; the process is exiting anyway.
-      console.error("telemetry final flush failed:", err);
+      console.error("telemetry final flush failed:", {
+        batches_lost: telemetryQueue.depth(),
+        code: (err as { code?: unknown }).code ?? "unknown",
+      });
     }
   };
 

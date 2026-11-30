@@ -239,6 +239,41 @@ One usage row is written per span carrying at least one mapped usage
 attribute. There is intentionally no `report_usage` tool in the MVP:
 the OTLP batch is the single telemetry intake.
 
+**Logs intake (Claude Code, #159).** `POST <telemetry.endpoint>/v1/logs`
+carries Claude Code's own export. Only log records whose `event.name`
+is `api_request` produce usage rows; every other record, attribute and
+body (prompts, responses, tool details, user ids) is skipped by a
+whitelist decoder and is never queued, logged or stored. Mapping:
+`model` → model; `input_tokens`, `output_tokens` → tokens;
+`cache_read_tokens`, `cache_creation_tokens` → `other_token_categories`;
+`cost_usd_micros` (OTLP integer) → `reported_cost_micro_usd`
+(`cost_source` `reported` means client-reported, not billing truth; the
+double `cost_usd` is never read); provider is `anthropic`. `agent_id`
+comes from the credential only (`user.id`, `session.id` and similar
+attributes never decide identity), so Claude Code subagents, which share
+the parent's process and credential, land on the parent agent's row.
+`task_id` comes only from a `polymer.task_id` attribute (record
+attribute, else Resource attribute; Claude Code copies
+`OTEL_RESOURCE_ATTRIBUTES` keys onto both) and is honored exactly as for
+spans: only for a task the authenticated agent coordinates or is assigned
+to; otherwise the row is stored with NULL `task_id` and
+`telemetry.task_id_rejected` increments once per record carrying the
+rejected (or malformed, over-long, non-UUID-shaped) claim, never per
+batch and never again for an exporter retry of a stored event. Empty and
+non-string claims are ignored. A resource attribute is fixed when the
+Claude Code process starts, so this attributes only sessions launched for
+one known task; no other attribute is read. Kept
+`api_request` events are capped at `telemetry.batch_max_spans` (413
+beyond it); scanned records are bounded separately by
+`telemetry.max_request_bytes` and a fixed ceiling of 100,000 records, so
+noise events never turn real usage into a 413. `usage_id` is a hash of
+(agent, session.id, event.sequence, event.timestamp, model, tokens, cost)
+written with INSERT OR IGNORE, so an exporter retry writes once; if
+session.id, event.sequence or event.timestamp is absent the id is random
+and idempotency does not apply. Despite its name, the
+`telemetry.flush_dropped_spans` counter counts dropped rows of either
+kind (spans and usage events). OTLP metrics remain deferred.
+
 ### Aggregation (exact formulas)
 
 All sums treat NULL as 0. SQLite INTEGER is 63-bit signed (≈9.2×10¹⁸
@@ -732,6 +767,11 @@ surfaces on MCP too — tool handlers rethrow it as JSON-RPC InvalidRequest
 
 ### OTLP Ingestion
 
+    POST <telemetry.endpoint>/v1/logs (default `/otel/v1/logs`)
+      Same auth, content types, limits and responses as /v1/traces;
+      see Usage Derivation, "Logs intake". `batch_max_spans` caps KEPT
+      api_request events, not scanned records.
+
     POST <telemetry.endpoint>/v1/traces (default `/otel/v1/traces`)
       Auth: agent session token as `Authorization: Bearer <token>`
       Content-Types: `application/x-protobuf` (preferred), `application/json`
@@ -1162,6 +1202,7 @@ and invalidates the old hash atomically; the operation writes an
     "batch_flush_ms": 1000,
     "batch_max_spans": 500,
     "queue_max_batches": 100,
+    "queue_max_bytes": 67108864,
     "max_request_bytes": 10485760
   },
   "auth": {
@@ -1203,6 +1244,7 @@ the key name says otherwise. `null` means unset/open.
     telemetry.batch_flush_ms: int (milliseconds), default 1000
     telemetry.batch_max_spans: int, default 500
     telemetry.queue_max_batches: int, default 100
+    telemetry.queue_max_bytes: bytes, default 67108864 (64 MiB of request-body wire bytes across queued batches; clamped to >= telemetry.max_request_bytes; must be finite and > 0)
     telemetry.max_request_bytes: bytes, default 10485760
     auth.initTokenExpiry: seconds, default 600
     auth.sessionTokenExpiry: seconds, default 604800 (7 days)

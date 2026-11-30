@@ -18,7 +18,9 @@ Setup boots the server next to `--dir` (`polymer.db`, pidfile,
 log), captures the first-run master, mints an OTP, enrolls, and
 verifies — then prints the server URL and agent id. Reruns reuse a
 healthy daemon and existing credentials. `polymer-setup --status`
-checks the daemon; `polymer-setup --stop` ends it.
+checks the daemon; `polymer-setup --stop` ends it. Add
+`--client claude` for Claude Code (writes `.mcp.json`); the default
+is `opencode` (writes `opencode.json`).
 
 Manual enrollment (against an already-running server):
 
@@ -56,23 +58,25 @@ Highest precedence first:
 `.gitignore`. Never paste its contents into comments, logs, or
 prompts. The MCP client config is host-native and carries no
 secrets: `opencode.json` (`mcp.servers.polymer`, a `local` stdio
-entry running `polymer-proxy`) for OpenCode, `.mcp.json` (type
-`http`) for Claude Code. The Bearer credential travels out of band:
-the OpenCode bridge reads it from `.polymrc` directly (OpenCode's
-shared service does not inherit the agent shell's environment, so
-env-substituted headers arrive empty), while Claude Code resolves
-`${POLYMER_SESSION_TOKEN}` in headers from the environment — set it
-from `.polymrc` before launch, per the order above. The installer
+entry running `polymer-proxy`) for OpenCode, `.mcp.json`
+(`mcpServers.polymer`, a `stdio` entry running `polymer-proxy`) for
+Claude Code. The proxy reads the Bearer from `.polymrc` directly, so
+no secret is needed in the shell environment (OpenCode's shared
+service would not inherit it anyway). Rerunning the installer
+upgrades a legacy http `.mcp.json` entry to this shape. The installer
 also leaves a marker-delimited Polymer section in `AGENTS.md` so an
 agent launched with no prompt discovers the managed connection and
 uses the preconfigured `polymer` tools instead of hand-rolling
-clients.
+clients. With `--client claude` it also adds a
+marker-delimited `@AGENTS.md` import to `CLAUDE.md` (Claude Code does
+not read `AGENTS.md`), appended to any existing file, never overwriting it.
 
 ## Tool lifecycle
 
 `register_agent` (once, via the installer) → `send_heartbeat` every
-~60s (well under the 300s default timeout; nothing else feeds
-liveness) → `claim_task` → work → `post_comment` → status to
+~60s (well under the 300s default timeout; under Claude Code the
+installer's hooks in `.claude/settings.local.json` also beat on session
+start, tool use and session end, but never claim or complete) → `claim_task` → work → `post_comment` → status to
 `done`/`failed`.
 
 - Identity always comes from the credential. There is no
@@ -104,6 +108,11 @@ usage/cost rows server-side (all optional; missing means NULL):
 - `gen_ai.request.model`, `gen_ai.provider.name`
 - `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`
 - `gen_ai.usage.cost_micro_usd` (integer micro-USD; floats are ignored)
+
+For Claude Code's own export (logs), launch the session with
+`OTEL_RESOURCE_ATTRIBUTES=polymer.task_id=<task uuid>`; the same honoring
+rule applies, but the value is fixed for the life of the process, so it
+only attributes a session started for one known task.
 
 Claim a task on a span with `polymer.task_id` (the task UUID) — it is
 honored only for tasks you coordinate or are assigned to. Never put
